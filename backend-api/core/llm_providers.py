@@ -188,6 +188,51 @@ def _is_token_limit_error(e: Exception) -> bool:
     return "max completion tokens" in str(e)
 
 
+def _generation_failure(e: Exception) -> str | None:
+    """The ``error_code`` of an upstream 4xx in which the provider reports that the model's own
+    GENERATION failed: cut at its token cap, not parseable, or off its schema — Groq's
+    ``json_validate_failed``, relayed by OpenRouter as a bare 400 with Groq's message. The model
+    answered, so it is the configuration's output failure; ``None`` for any other 4xx."""
+    if _is_token_limit_error(e):
+        return "output_truncated"
+    body = getattr(e, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return None
+    message = str(error.get("message", "")).lower()
+    if "does not match the expected schema" in message:
+        return "schema_validation_failed"
+    if "generated output that could not be parsed" in message:
+        return "json_parse_failed"
+    return "json_parse_failed" if error.get("code") == "json_validate_failed" else None
+
+
+def _output_failure(
+    provider: str,
+    model: str,
+    node_name: str | None,
+    usage: dict,
+    error_code: str,
+    **said: object,
+) -> HTTPException:
+    """The model ANSWERED and left nothing gradeable: the caller grades it as the
+    configuration's miss and prices it, so the spend rides the error in the success
+    path's ``step_tokens`` shape. One envelope, whether this side's parse found it or
+    the provider's did."""
+    spent = {k: v for k, v in usage.items() if k != "reasoning_text"}
+    return HTTPException(
+        422,
+        {
+            "upstream_provider": provider,
+            "upstream_model": model,
+            "error_code": error_code,
+            "node": node_name,
+            "step_tokens": {node_name or "llm": spent},
+            **said,
+        },
+    )
+
+
 def _retryable(e: Exception, provider: str) -> bool:
     """A failed request worth sending again: a 5xx, or a connection that never got a response.
 
@@ -204,12 +249,14 @@ def _retryable(e: Exception, provider: str) -> bool:
 
 def _left_unreported(e: Exception, provider: str) -> bool:
     """A failed request that may have reached a model and came back with no usage: a 5xx / 408,
-    or a connection that broke after the request left. Reported as ``unreported_attempts``, so
-    PromptPotter holds exactly these at their bound and reads every other attempt off the sums.
-    A timeout is not one: it marks the whole call ``unreported``."""
+    a 4xx in which the provider reports the model's own generation failed (it generated, and
+    the error carries no token counts), or a connection that broke after the request left.
+    Reported as ``unreported_attempts``, so PromptPotter holds exactly these at their bound and
+    reads every other attempt off the sums. A timeout is not one: it marks the whole call
+    ``unreported``."""
     status = getattr(e, "status_code", None)
     if status is not None:
-        return status >= 500 or status == 408
+        return status >= 500 or status == 408 or _generation_failure(e) is not None
     connection_error, timeout_error = _sdk_errors(provider)
     if not isinstance(e, connection_error) or isinstance(e, timeout_error):
         return False
@@ -496,8 +543,17 @@ def _send_error(
             headers=headers,
         )
     if status and 400 <= status < 500:
-        if _is_token_limit_error(e):
-            usage["finish_reason"] = "length"
+        if failed := _generation_failure(e):
+            # Not re-driven: the generation is not in hand to repair from (OpenRouter drops
+            # Groq's `failed_generation`), and the same request reproduces it.
+            header = fmt_fields(node, f"HTTP {status} {failed}", f"{provider}:{model}")
+            logger.warning("%s %s\n%s", TAG_LLM_ERR, header, continuation(upstream, "upstream"))
+            said: dict = {"upstream_status": status, "upstream_message": upstream}
+            if failed == "output_truncated":
+                usage["finish_reason"] = said["finish_reason"] = "length"
+            elif failed == "schema_validation_failed":
+                said["validation_errors"] = upstream
+            return _output_failure(provider, model, node_name, usage, failed, **said)
         # Upstream 4xx is the caller's fault — propagate as 4xx, not
         # 502. 502 Bad Gateway implies the upstream is broken, which
         # mis-signals a wire-format error to optimizers like
@@ -799,26 +855,17 @@ async def llm_call(
             error_code, problem = "json_parse_failed", "Response was not valid JSON."
         if not problem:
             return parsed
-        # The model ANSWERED and was billed; the caller grades this as the configuration's miss and
-        # prices it, so the spend rides the error in the success path's `step_tokens` shape.
-        detail = {
-            "upstream_provider": provider,
-            "upstream_model": model,
-            "error_code": error_code,
-            "node": node_name,
-            "step_tokens": {
-                node_name or "llm": {k: v for k, v in usage.items() if k != "reasoning_text"}
-            },
-        }
         if truncated:
             # Cut off at max_tokens. A repair resend at the same cap would be cut off again and
             # the cap is never raised, so the truncation is the result.
-            raise HTTPException(422, {**detail, "error_code": "output_truncated", "finish_reason": "length"})
+            raise _output_failure(
+                provider, model, node_name, usage, "output_truncated", finish_reason="length"
+            )
         if repairs < _STRUCTURED_REPAIR_ATTEMPTS and attempt < _MAX_ATTEMPTS:
             repairs += 1
             _note_repair(node_name, repairs, problem, warnings)
             _append_repair_turn(messages, content, problem)
             continue
-        if error_code == "schema_validation_failed":
-            detail["validation_errors"] = problem
-        raise HTTPException(422, detail)
+        off_schema = error_code == "schema_validation_failed"
+        said = {"validation_errors": problem} if off_schema else {}
+        raise _output_failure(provider, model, node_name, usage, error_code, **said)

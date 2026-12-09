@@ -102,22 +102,75 @@ def test_every_attempt_is_counted_and_its_usage_summed(provider):
 
 
 @pytest.mark.parametrize(
-    "outcome",
+    "outcome, unreported",
     [
-        _reply('{"answer": "cut of', finish="length"),
-        _status_error(openai.BadRequestError, 400, _TOKEN_LIMIT_BODY),
+        (_reply('{"answer": "cut of', finish="length"), None),
+        # The provider's 400 carries no usage for what the model generated up to its cap.
+        (_status_error(openai.BadRequestError, 400, _TOKEN_LIMIT_BODY), 1),
     ],
     ids=["truncated_reply", "token_limit_error"],
 )
-def test_a_hit_output_cap_is_the_result_not_a_retry(provider, outcome):
+def test_a_hit_output_cap_is_the_result_not_a_retry(provider, outcome, unreported):
     stub = provider(outcome)
     usage = {}
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as err:
         _call(usage, output_format="schema", schema=_SCHEMA)
     assert usage["attempts"] == len(stub.sent) == 1
-    assert "unreported_attempts" not in usage
+    assert usage.get("unreported_attempts") == unreported
     assert usage["finish_reason"] == "length"
     assert stub.sent[0]["max_tokens"] == 64
+    assert err.value.status_code == 422
+    assert err.value.detail["error_code"] == "output_truncated"
+
+
+def _relayed(message):
+    return {
+        "error": {
+            "message": f"Upstream error from Groq: {message}",
+            "code": 400,
+            "metadata": {"provider_name": "Groq"},
+        }
+    }
+
+
+_PARSE_FAILED = "Parsing failed. The model generated output that could not be parsed."
+_OFF_SCHEMA = "Generated JSON does not match the expected schema."
+_GROQ_NATIVE = {"error": {"code": "json_validate_failed", "failed_generation": "{"}}
+
+
+@pytest.mark.parametrize(
+    "body, code",
+    [
+        (_relayed(_PARSE_FAILED), "json_parse_failed"),
+        (_relayed(_OFF_SCHEMA), "schema_validation_failed"),
+        (_GROQ_NATIVE, "json_parse_failed"),
+    ],
+    ids=["relayed_parse_failure", "relayed_schema_mismatch", "groq_native"],
+)
+def test_a_provider_reported_generation_failure_is_a_miss(provider, body, code):
+    stub = provider(_status_error(openai.BadRequestError, 400, body))
+    usage = {}
+    with pytest.raises(HTTPException) as err:
+        _call(usage, node_name="llm_only", output_format="schema", schema=_SCHEMA)
+    # The model answered: the configuration's miss (422, an output-failure code), never
+    # a client fault.
+    assert (err.value.status_code, err.value.detail["error_code"]) == (422, code)
+    spent = err.value.detail["step_tokens"]["llm_only"]
+    assert spent["attempts"] == len(stub.sent) == 1
+    # It generated and the 400 says nothing of its tokens: unknown spend, never a known zero.
+    assert spent["unreported_attempts"] == 1
+    assert "input" not in spent and "output" not in spent
+
+
+def test_any_other_client_error_stays_the_callers_fault(provider):
+    refusal = {"error": {"code": "invalid_request", "message": "bad temperature"}}
+    provider(_status_error(openai.BadRequestError, 400, refusal))
+    usage = {}
+    with pytest.raises(HTTPException) as err:
+        _call(usage, output_format="schema", schema=_SCHEMA)
+    assert err.value.status_code == 400
+    assert err.value.detail["error_code"] == "invalid_request"
+    assert "unreported_attempts" not in usage
 
 
 @pytest.mark.parametrize(
